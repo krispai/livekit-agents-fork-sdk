@@ -7,10 +7,10 @@ API, publishes one result, and leaves.
 It doesn't apply a threshold and doesn't act on the call. Your bot or platform receives the
 result and decides what to do: drop the call, move it to a cheaper model, or carry on.
 
-> **Status: built, not yet run on a live call.** The detection client is covered by unit tests
-> and was run over a real WebSocket against a local stand-in for the API. The connector and the
-> demo bot have not yet been run in a LiveKit room or against the real API. See
-> [What still needs validating](#what-still-needs-validating).
+> **Status: built, not yet run on a live call.** The detection client is covered by unit tests.
+> Against the real API, only the refusal of a wrong key has been checked; no session with a
+> valid key has been run yet. The connector and the demo bot have not been run in a LiveKit
+> room. See [How to test](#how-to-test).
 
 ## What is in this folder
 
@@ -20,6 +20,7 @@ result and decides what to do: drop the call, move it to a cheaper model, or car
 | `demo_bot.py` | A sample voice bot that reads the result and drops the call or switches model |
 | `Dockerfile` | Container for the connector |
 | `.env.example` | All settings, with comments |
+| `detect_file.py` | Checks one WAV file with the API, without LiveKit |
 | `dispatch-rule.example.json` | SIP dispatch rule that starts the bot and the connector together |
 | `PLAN.md` | The development plan, with what is done and what is open |
 
@@ -37,6 +38,69 @@ The detection logic itself is `AICallerDetector` in the plugin
 5. The connector publishes the result and leaves the room.
 
 If anything fails, the result is `unknown` with a reason. The call is never blocked.
+
+## How to test
+
+There are four levels. Each needs more than the one before, so start at the top.
+
+| Level | What it proves | You need |
+|---|---|---|
+| 1. Unit tests | The client's protocol, pacing, retry and failure handling | Nothing |
+| 2. Live API tests | The real API accepts our sessions and returns results | `KRISP_API_KEY` |
+| 3. One file | A verdict for a recording of your choice | `KRISP_API_KEY`, a WAV file |
+| 4. A real call | The connector and bot work in a room | A LiveKit project, a phone number, `KRISP_API_KEY` |
+
+Run levels 1 and 2 from the repository root, after `make install`.
+
+**1. Unit tests.** No network and no key. They take under a second.
+
+```bash
+uv run pytest --unit tests/test_krisp_caller_detection.py
+```
+
+**2. Live API tests.** These open real sessions and count against your account's usage.
+
+```bash
+export KRISP_API_KEY=...
+uv run pytest --plugin krisp tests/test_plugin_krisp_caller_detection_live.py -v
+```
+
+| Test | Checks | Needs |
+|---|---|---|
+| `test_invalid_key_is_refused` | A wrong key gives `unknown` with the API's error code | Network only |
+| `test_session_is_accepted_and_ends_cleanly` | The API accepts the hello and the audio, and the stream ran at real time | Key |
+| `test_human_recording_is_not_flagged_synthetic` | A human recording gets `human` or `uncertain` | Key, `KRISP_AICD_TEST_HUMAN_WAV` |
+| `test_synthetic_recording_is_flagged` | A synthetic recording gets `synthetic` or `suspicious` | Key, `KRISP_AICD_TEST_SYNTHETIC_WAV` |
+
+The last two are skipped unless you point the variables at your own recordings: 16-bit PCM WAV,
+one voice, at least 15 s of speech. The repository carries no recordings. To test another
+endpoint, set `KRISP_AICD_URL`.
+
+**3. One file.** Streams a WAV file in real time, as the connector streams a call, and prints
+the result. Run it from this folder, after the install step under [Setup](#setup):
+
+```bash
+export KRISP_API_KEY=...
+python detect_file.py caller.wav
+```
+
+```json
+{
+  "verdict": "synthetic",
+  "synthetic_score": 0.9696,
+  "reason": "screening_complete",
+  "speech_ms": 3880,
+  "audio_ms": 4100,
+  "request_id": "9f2c4e1a-7b3d-4c8e-a1f0-2d6b5e8c9a14"
+}
+```
+
+The exit code is 0 for a verdict, 1 for `unknown` and 2 for a bad file or a missing key. Add
+`-v` to see the client's logs. A file is not a phone call: the phone network changes the audio,
+so a recording that is detected here can still be missed on a real call, and the reverse.
+
+**4. A real call.** Follow [Setup](#setup), call the number, and work through
+[What still needs validating](#what-still-needs-validating).
 
 ## Setup
 
@@ -200,7 +264,7 @@ was written.
 |---|---|
 | A hidden agent can publish a data message that the bot receives | Result delivery depends on it. If it can't, the connector has to join visible |
 | A SIP call gives clean caller-only audio at 16 kHz | Detection quality depends on it |
-| The real API accepts the session and returns a verdict | The client has only been run against a stand-in |
+| The real API accepts a session with a valid key and returns a verdict | Only a wrong key has been tried against the real API. Levels 2 and 3 of [How to test](#how-to-test) cover this |
 | Silence inserted while the sender waits for audio is rare on a real call | The sender keeps a 40 ms cushion. Network jitter above that adds short silent gaps |
 | The bot receives the result when it joins late | Data messages aren't replayed |
 | Both demo actions work on a live call | `drop` deletes the room; `downgrade` switches the session's model |
