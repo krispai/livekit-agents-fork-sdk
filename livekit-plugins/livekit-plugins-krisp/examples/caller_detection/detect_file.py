@@ -55,7 +55,7 @@ async def detect_file(
                         )
                     )
                     sent += 1
-                    # Real time: the API refuses audio sent faster than it was spoken.
+                    # Real time, as audio arrives on a call.
                     await asyncio.sleep(max(0.0, start + sent * FRAME_MS / 1000 - loop.time()))
                 stream.end_input()
                 return await result

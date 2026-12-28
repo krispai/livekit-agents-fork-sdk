@@ -16,8 +16,11 @@ Properties under test, each taken from the API's contract:
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import logging
+import sys
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -640,3 +643,127 @@ async def test_api_key_and_metadata_stay_out_of_logs(caplog: pytest.LogCaptureFi
     assert caplog.records
     assert "secret-key-123" not in logged
     assert "+15550100" not in logged
+
+
+@pytest.mark.virtual_time
+async def test_error_code_tells_an_api_error_from_a_normal_end() -> None:
+    refused = FakeWS(auto_ready=False)
+    refused.feed_error("unauthorized", close_code=1008, retryable=False)
+    stream = ScriptedDetector([refused]).stream()
+    stream.push_frame(make_frame())
+    assert (await stream.result()).reason == "unauthorized"
+    assert stream.error_code == "unauthorized"
+
+    ended = FakeWS()
+    stream = ScriptedDetector([ended]).stream()
+    await push_realtime(stream, 0.1)
+    ended.feed_end("human", 0.9)
+    assert (await stream.result()).reason == "screening_complete"
+    assert stream.error_code is None
+
+    # A client-side failure is not an API error either.
+    stream = ScriptedDetector([OSError("down")], max_retries=0).stream()
+    stream.push_frame(make_frame())
+    assert (await stream.result()).reason == "connect_failed"
+    assert stream.error_code is None
+
+
+@pytest.mark.virtual_time
+async def test_verdict_updates_are_kept_in_order() -> None:
+    ws = FakeWS()
+    stream = ScriptedDetector([ws], mode="continuous").stream()
+    await push_realtime(stream, 1.0)
+    ws.feed({"type": "verdict", "verdict": "human", "confidence": 0.9, "final": False})
+    await push_realtime(stream, 1.0)
+    ws.feed({"type": "verdict", "verdict": "synthetic", "confidence": 0.8, "final": True})
+    ws.feed_end("synthetic", 0.8, reason="end_of_audio")
+
+    assert (await stream.result()).verdict == "synthetic"
+    updates = stream.verdict_updates
+    assert [(u["verdict"], u["confidence"], u["final"]) for u in updates] == [
+        ("human", 0.9, False),
+        ("synthetic", 0.8, True),
+    ]
+    assert 900 <= updates[0]["at_ms"] <= 1100
+    assert 1900 <= updates[1]["at_ms"] <= 2100
+
+
+# -- examples/caller_detection/run_dataset.py: the rules QA results are compared by ----------
+
+
+def _run_dataset() -> Any:
+    path = (
+        Path(__file__).parent.parent
+        / "livekit-plugins/livekit-plugins-krisp/examples/caller_detection/run_dataset.py"
+    )
+    spec = importlib.util.spec_from_file_location("krisp_aicd_run_dataset", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("expected", "verdict", "error", "status"),
+    [
+        ("synthetic", "synthetic", "", "pass"),
+        ("synthetic", "suspicious", "", "pass"),
+        ("synthetic", "uncertain", "", "fail"),
+        ("human", "human", "", "pass"),
+        ("human", "uncertain", "", "fail"),
+        ("unknown", "unknown", "", "pass"),
+        ("unknown", "human", "", "fail"),
+        ("", "synthetic", "", "recorded"),
+        ("", "unknown", "session_idle_timeout", "fail"),
+        ("human", "human", "connection_lost", "fail"),
+    ],
+)
+def test_dataset_verdict_rules(expected: str, verdict: str, error: str, status: str) -> None:
+    assert _run_dataset().judge(expected, verdict, error)[0] == status
+
+
+def test_dataset_manifest_and_baseline(tmp_path: Path) -> None:
+    rd = _run_dataset()
+    manifest = tmp_path / "set.csv"
+    manifest.write_text(
+        "file,expected,step,mode,id\n"
+        "real/a.wav,human,7,,\n"
+        "ai/b.wav,Synthetic,7,both,clone-b\n"
+        "ivr/c.wav,,9,continuous,\n"
+    )
+    cases = rd.load_manifest(manifest, "screening")
+    assert [(c.id, c.expected, c.mode) for c in cases] == [
+        ("real/a.wav", "human", "screening"),
+        ("clone-b", "synthetic", "screening"),
+        ("clone-b", "synthetic", "continuous"),
+        ("ivr/c.wav", "", "continuous"),
+    ]
+    assert cases[0].path == (tmp_path / "real/a.wav").resolve()
+
+    manifest.write_text("file,expected\na.wav,robot\n")
+    with pytest.raises(ValueError, match="expected must be"):
+        rd.load_manifest(manifest, "screening")
+
+    # A baseline from another tool: matched by ID, or by file name when the folder differs.
+    saved = tmp_path / "good.csv"
+    saved.write_text(
+        "file,mode,verdict,end,error\n"
+        "set7/a.wav,screening,human,screening_complete,\n"
+        "clone-b,continuous,synthetic,end_of_audio,\n"
+    )
+    baseline = rd.load_baseline(saved)
+    assert rd.find_baseline(baseline, cases[0]) == {
+        "verdict": "human",
+        "end": "screening_complete",
+        "error": "",
+    }
+    assert rd.find_baseline(baseline, cases[1]) is None  # clone-b was saved in continuous only
+
+    result = rd.CallResult(
+        id="clone-b", file="b.wav", step="7", mode="continuous", expected="synthetic"
+    )
+    result.verdict, result.end, result.status = "suspicious", "end_of_audio", "pass"
+    rd.apply_baseline(result, rd.find_baseline(baseline, cases[2]))
+    assert result.status == "fail"
+    assert "verdict: saved synthetic, got suspicious" in result.note

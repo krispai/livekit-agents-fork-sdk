@@ -29,14 +29,18 @@ runs in parallel and doesn't need this repo).
 |---|---|---|
 | 0. Prepare the fork | Done | The branch is rebased on `krispai/livekit-agents-fork-sdk` `main` of 2026-12-24 (`livekit-agents@1.9.7`), which already contains the turn and interruption prediction work |
 | 1. Room spike | Not done | Needs a LiveKit project and a test phone number |
-| 2. Detection client | Done, tested | `livekit/plugins/krisp/caller_detection.py`. 41 hermetic tests in `tests/test_krisp_caller_detection.py`. Live tests in `tests/test_plugin_krisp_caller_detection_live.py`; of those, only the wrong-key test has been run, and it passes against the real API. No session with a valid key has been run yet |
+| 2. Detection client | Done, tested | `livekit/plugins/krisp/caller_detection.py`. 54 hermetic tests in `tests/test_krisp_caller_detection.py`. Live tests in `tests/test_plugin_krisp_caller_detection_live.py`, ordered by the steps of the QA test flow; of those, only the wrong-key test has been run, and it passes against the real API. No session with a valid key has been run yet |
 | 3. Connector | Written, not run | `examples/caller_detection/connector.py`. Passes lint and strict type checks. Never run in a room |
 | 4. Publish results | Written, not run | Data message and OpenTelemetry span in `connector.py` |
 | 5. Demo bot | Written, not run | `examples/caller_detection/demo_bot.py` |
 | 6. Package | Written, not built | `Dockerfile`, `.env.example`, dispatch rule example and `README.md` in the same folder. The image was never built |
 
-`examples/caller_detection/detect_file.py` was added outside the original plan: it checks one WAV
-file with the API, without LiveKit. How to run every level of testing is in `README.md` in this
+`examples/caller_detection/detect_file.py` and `run_dataset.py` were added outside the original
+plan. The first checks one WAV file with the API, without LiveKit. The second runs a labelled set
+of recordings and compares the results call by call with a saved run. The live tests and the
+runner follow the steps of the QA test flow for the API, with the same verdict rules, so QA can
+compare a run through this client with a run made directly against the API. How to run every
+level of testing, and which steps of the flow the client can reach, is in `README.md` in this
 folder, under "How to test".
 
 Two things differ from the design below:

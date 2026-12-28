@@ -21,6 +21,7 @@ result and decides what to do: drop the call, move it to a cheaper model, or car
 | `Dockerfile` | Container for the connector |
 | `.env.example` | All settings, with comments |
 | `detect_file.py` | Checks one WAV file with the API, without LiveKit |
+| `run_dataset.py` | Runs a labelled set of recordings and compares the results with a saved run |
 | `dispatch-rule.example.json` | SIP dispatch rule that starts the bot and the connector together |
 | `PLAN.md` | The development plan, with what is done and what is open |
 
@@ -41,40 +42,55 @@ If anything fails, the result is `unknown` with a reason. The call is never bloc
 
 ## How to test
 
-There are four levels. Each needs more than the one before, so start at the top.
+The tests follow the QA test flow for the API ("AI Caller Detection: test flow"), so a run
+through this client can be compared with a QA run made directly against the API, for the same
+recordings. There are five levels. Each needs more than the one before.
 
 | Level | What it proves | You need |
 |---|---|---|
 | 1. Unit tests | The client's protocol, pacing, retry and failure handling | Nothing |
-| 2. Live API tests | The real API accepts our sessions and returns results | `KRISP_API_KEY` |
+| 2. Live API tests | Flow steps 1 to 6, as far as the client can reach them | `KRISP_API_KEY` |
 | 3. One file | A verdict for a recording of your choice | `KRISP_API_KEY`, a WAV file |
-| 4. A real call | The connector and bot work in a room | A LiveKit project, a phone number, `KRISP_API_KEY` |
+| 4. A data set | Flow steps 6 to 14 and 16: verdicts for a labelled set, compared with saved results | `KRISP_API_KEY`, the QA recordings |
+| 5. A real call | The connector and bot work in a room | A LiveKit project, a phone number, `KRISP_API_KEY` |
 
-Run levels 1 and 2 from the repository root, after `make install`.
+Run levels 1 and 2 from the repository root, after `make install`. Levels 2 to 4 open real
+sessions and count against the account's usage. To test another server (stage, plive), set
+`KRISP_AICD_URL`.
 
-**1. Unit tests.** No network and no key. They take under a second.
+**1. Unit tests.** No network and no key. They take under a second. Put the file before
+`--unit`; the other way round, pytest reads the path as the flag's value and runs every unit
+test in the repository.
 
 ```bash
-uv run pytest --unit tests/test_krisp_caller_detection.py
+uv run pytest tests/test_krisp_caller_detection.py --unit
 ```
 
-**2. Live API tests.** These open real sessions and count against your account's usage.
+**2. Live API tests.** Each test name starts with the number of its step in the flow.
 
 ```bash
 export KRISP_API_KEY=...
 uv run pytest --plugin krisp tests/test_plugin_krisp_caller_detection_live.py -v
 ```
 
-| Test | Checks | Needs |
-|---|---|---|
-| `test_invalid_key_is_refused` | A wrong key gives `unknown` with the API's error code | Network only |
-| `test_session_is_accepted_and_ends_cleanly` | The API accepts the hello and the audio, and the stream ran at real time | Key |
-| `test_human_recording_is_not_flagged_synthetic` | A human recording gets `human` or `uncertain` | Key, `KRISP_AICD_TEST_HUMAN_WAV` |
-| `test_synthetic_recording_is_flagged` | A synthetic recording gets `synthetic` or `suspicious` | Key, `KRISP_AICD_TEST_SYNTHETIC_WAV` |
+| Test | Flow case | Expected | Needs |
+|---|---|---|---|
+| `test_step01_key_that_does_not_exist_is_refused` | A key that does not exist | `unknown`, error `unauthorized` | Network only |
+| `test_step02_start_message_is_accepted` | The client's start message, both modes | Normal end, `unknown`, audio counted at real time | Key |
+| `test_step02_customer_data_of_4096_bytes_is_accepted` | Customer data of 4,096 bytes | Accepted | Key |
+| `test_step03_frame_size_does_not_change_the_verdict` | Frames of 10, 20 and 200 ms | The same verdict | Key, AI recording |
+| `test_step04_pause_near_the_start_gives_the_normal_verdict` | 5 s without audio at the start | `synthetic` or `suspicious` | Key, AI recording |
+| `test_step05_end_before_any_audio_is_a_normal_end_with_unknown` | The end before any audio | Normal end, `unknown` | Key |
+| `test_step05_short_speech_then_end_is_a_normal_end_with_unknown` | 1.5 s of speech, then the end | Normal end, `unknown` | Key, real recording |
+| `test_step05_client_closes_after_3_seconds` | The client closes after 3 s, both modes | No verdict, reason `cancelled` | Key |
+| `test_step06_real_voice_is_human` | A real voice | `human` | Key, real recording |
+| `test_step06_ai_voice_is_synthetic_or_suspicious` | An AI voice | `synthetic` or `suspicious` | Key, AI recording |
+| `test_step07_continuous_gives_the_same_final_verdict_as_screening` | The same call in continuous mode | The same final verdict | Key, AI recording |
 
-The last two are skipped unless you point the variables at your own recordings: 16-bit PCM WAV,
-one voice, at least 15 s of speech. The repository carries no recordings. To test another
-endpoint, set `KRISP_AICD_URL`.
+The recordings come from `KRISP_AICD_TEST_HUMAN_WAV` and `KRISP_AICD_TEST_SYNTHETIC_WAV`:
+16-bit PCM WAV, one voice, at least 15 s of speech, starting with speech. Use files from the QA
+"first check" set. Tests that need a recording are skipped without it; the repository carries
+none.
 
 **3. One file.** Streams a WAV file in real time, as the connector streams a call, and prints
 the result. Run it from this folder, after the install step under [Setup](#setup):
@@ -99,7 +115,85 @@ The exit code is 0 for a verdict, 1 for `unknown` and 2 for a bad file or a miss
 `-v` to see the client's logs. A file is not a phone call: the phone network changes the audio,
 so a recording that is detected here can still be missed on a real call, and the reverse.
 
-**4. A real call.** Follow [Setup](#setup), call the number, and work through
+**4. A data set.** `run_dataset.py` sends a labelled set of recordings through the client,
+judges each verdict by the flow's rules, and compares each call with a saved good result. Run
+it from this folder.
+
+```bash
+export KRISP_API_KEY=...
+python run_dataset.py --manifest set.csv --label stage            # one by one
+python run_dataset.py --manifest set.csv --mode both --concurrency 10
+python run_dataset.py --manifest set.csv --baseline good/results.csv
+python run_dataset.py --human real/ --synthetic ai/               # folders, no manifest
+```
+
+The manifest is a CSV file. Only `file` is required:
+
+```csv
+file,expected,step,mode,id
+real/anna.wav,human,7 big labelled set,,
+ai/clone-03.wav,synthetic,7 big labelled set,both,
+other/hold-music.wav,unknown,11 other sounds,,
+ivr/menu.wav,,9 automatic messages,,
+```
+
+| Column | Meaning |
+|---|---|
+| `file` | The recording, relative to the manifest. 16-bit WAV is read directly; other formats are decoded with PyAV |
+| `expected` | `human`, `synthetic`, `unknown`, or empty to only write the verdict down |
+| `step` | Free text, used to group the report. Use the flow's step |
+| `mode` | `screening`, `continuous` or `both`. Overrides `--mode` |
+| `id` | Name of the call in the results. Default: the `file` value |
+
+The rules are the flow's. A call expected to be `synthetic` passes on `synthetic` or
+`suspicious`. A call expected to be `human` passes on `human` only; `uncertain` fails. A call
+that ends with an error fails, whatever was expected. Every failed call is run again alone; if
+it then passes, it is reported as `flaky`, not as failed (`--no-rerun` turns this off).
+
+The run writes four files to `--out` (default `aicd-results/<time>`):
+
+| File | Content |
+|---|---|
+| `results.csv` | One row per call: `id`, `file`, `step`, `mode`, `expected`, `verdict`, `confidence`, `synthetic_score`, `end`, `error`, `speech_ms`, `audio_ms`, `request_id`, `seconds`, `status`, `note` |
+| `results.json` | The same, plus every verdict received during the call with its time, and the first attempt of a call that was run again |
+| `report.md` | Totals, a table by step and mode, and every difference with its session ID |
+| `client.log` | The client's log for the run |
+
+`verdict`, `end` and `error` are the three fields the flow compares. `end` is the API's
+`end.reason`; `error` is the API's `error.code`, or a client-side reason such as
+`connection_lost`. `confidence` is the API's own value, as a direct API client sees it.
+
+`--baseline` takes a `results.json` or `results.csv` of an earlier run, or any CSV with the
+columns `id` (or `file`), `mode`, and some of `verdict`, `end`, `error`. So results saved by
+another tool can be the baseline, after an export to those columns. Calls are matched by ID
+and mode, then by file name. A call that differs from its saved result fails.
+
+The run also searches its output files for the API key and says so in the report. The exit
+code is 0 when every call passed, 1 when a call failed or the key was found, and 2 for bad
+input.
+
+To keep results comparable with a direct API run, the runner turns two client features off:
+retries, and the 30 s screening deadline. The connector keeps both on.
+
+**How the flow's steps are covered**
+
+| Flow step | Through this client |
+|---|---|
+| 1. Sign in | A key that does not exist: live test. No key: refused by the client before it connects (unit test). Wrong header format and key in the web address: not reachable, the client always sends the key in the `Authorization` header |
+| 2. Start message | Valid start message in both modes, and 4,096 bytes of customer data: live tests. 4,097 bytes: refused by the client (unit test). All invalid start messages: not reachable, the client builds the message itself |
+| 3. Audio messages | Frame sizes: live test, and `run_dataset.py --frame-ms`. The frame size is what the client is given; on the wire it always sends 20 ms messages. Oversized, odd-sized and empty messages: not reachable |
+| 4. Speed and pauses | A gap at the start: live test. The client sends at real time and fills gaps with silence, so faster-than-real-time audio and the idle error cannot be produced with it |
+| 5. End of the call | Live tests. A dropped connection is covered by unit tests only |
+| 6 to 9. Verdicts | `run_dataset.py` with the same recordings; two files as live tests |
+| 10. Sound quality | `run_dataset.py`, on recordings that QA has already processed (codec, loss, noise). The runner does not degrade audio itself |
+| 11. Other sounds | `run_dataset.py`, with `expected` set to `unknown`, to the voice's verdict, or left empty |
+| 12. Long call | `run_dataset.py --mode continuous`; the verdicts during the call are in `results.json` |
+| 13. Many calls at once | `run_dataset.py --concurrency 10`, then the same set one by one with `--baseline` on the first run. The eleventh call and the crashed client are not covered |
+| 14. Known bugs again | `run_dataset.py` with those recordings |
+| 15. Dashboard | Not applicable |
+| 16. Compare and report | `run_dataset.py`: `--baseline`, the second run of failed calls, the key search and `report.md` |
+
+**5. A real call.** Follow [Setup](#setup), call the number, and work through
 [What still needs validating](#what-still-needs-validating).
 
 ## Setup

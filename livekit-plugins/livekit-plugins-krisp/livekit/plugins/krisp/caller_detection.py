@@ -271,6 +271,9 @@ class CallerDetectionStream:
         self._request_id: str | None = None
         self._verdict = "unknown"
         self._confidence = 0.0
+        self._error_code: str | None = None
+        self._verdict_updates: list[dict[str, Any]] = []
+        self._ready_at: float | None = None
 
         self._result_fut: asyncio.Future[CallerDetectionResult] = (
             asyncio.get_running_loop().create_future()
@@ -331,6 +334,26 @@ class CallerDetectionStream:
     def request_id(self) -> str | None:
         """The API's session ID, once the session is ready."""
         return self._request_id
+
+    @property
+    def error_code(self) -> str | None:
+        """The API's ``error.code`` if the last session ended with an API error.
+
+        ``CallerDetectionResult.reason`` carries the same value in that case. This tells
+        an API error apart from a normal end and from a client-side failure.
+        """
+        return self._error_code
+
+    @property
+    def verdict_updates(self) -> list[dict[str, Any]]:
+        """Every ``verdict`` message of the last session, in order.
+
+        Each entry has ``verdict``, ``confidence``, ``final`` and ``at_ms``: the
+        milliseconds between ``ready`` and the message, which is close to the position in
+        the audio because the audio is sent at real time. For tests and diagnostics; a
+        caller that acts on the call needs only :meth:`result`.
+        """
+        return list(self._verdict_updates)
 
     async def result(self) -> CallerDetectionResult:
         """Wait for the result. Never raises for an API or network failure."""
@@ -437,6 +460,8 @@ class CallerDetectionStream:
     async def _run_session(self) -> CallerDetectionResult:
         detector = self._detector
         self._end_timed_out = False
+        self._error_code = None
+        self._verdict_updates = []
 
         try:
             ws = await asyncio.wait_for(detector._connect_ws(), detector._connect_timeout)
@@ -475,6 +500,7 @@ class CallerDetectionStream:
                 )
             request_id = ready.get("request_id")
             self._request_id = request_id if isinstance(request_id, str) else None
+            self._ready_at = asyncio.get_running_loop().time()
             logger.info(
                 "caller detection session ready",
                 extra={"request_id": self._request_id, "mode": detector._mode},
@@ -486,6 +512,16 @@ class CallerDetectionStream:
                 msg_type = msg.get("type")
                 if msg_type == "verdict":
                     self._set_verdict(msg)
+                    self._verdict_updates.append(
+                        {
+                            "verdict": msg.get("verdict"),
+                            "confidence": msg.get("confidence"),
+                            "final": bool(msg.get("final")),
+                            "at_ms": round(
+                                (asyncio.get_running_loop().time() - self._ready_at) * 1000
+                            ),
+                        }
+                    )
                 elif msg_type == "end":
                     self._set_verdict(msg)
                     return self._make_result(
@@ -556,8 +592,9 @@ class CallerDetectionStream:
             retry_after = 0.0
 
         # Branch on the code only; the message text can change and is not logged as a reason.
+        self._error_code = str(error.get("code") or "error")
         return _SessionError(
-            str(error.get("code") or "error"),
+            self._error_code,
             retryable=retryable,
             retry_after=retry_after,
             detail=str(error.get("message") or ""),
