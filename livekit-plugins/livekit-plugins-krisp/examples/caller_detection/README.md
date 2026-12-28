@@ -23,6 +23,7 @@ result and decides what to do: drop the call, move it to a cheaper model, or car
 | `.env.example` | All settings, with comments |
 | `detect_file.py` | Checks one WAV file with the API, without LiveKit |
 | `run_dataset.py` | Runs a labelled set of recordings and compares the results with a saved run |
+| `make_test_token.py` | Makes a join token for a browser test: it starts the connector and the demo bot in a new room |
 | `dispatch-rule.example.json` | SIP dispatch rule that starts the bot and the connector together |
 | `PLAN.md` | The development plan, with what is done and what is open |
 | `USAGE.md` | Short usage guide for developers who integrate the connector |
