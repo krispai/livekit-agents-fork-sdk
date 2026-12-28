@@ -12,6 +12,7 @@ From the repository root:
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e livekit-agents -e livekit-plugins/livekit-plugins-krisp
+pip install pytest pytest-asyncio   # only for the live tests at the end
 cd livekit-plugins/livekit-plugins-krisp/examples/caller_detection
 export KRISP_API_KEY=...          # never in a file or a chat
 LIST=<path to>/AICD_test_audio/test_audio_list.csv
