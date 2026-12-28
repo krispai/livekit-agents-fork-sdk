@@ -8,9 +8,10 @@ It doesn't apply a threshold and doesn't act on the call. Your bot or platform r
 result and decides what to do: drop the call, move it to a cheaper model, or carry on.
 
 > **Status: built, not yet run on a live call.** The detection client is covered by unit tests.
-> Against the real API, only the refusal of a wrong key has been checked; no session with a
-> valid key has been run yet. The connector and the demo bot have not been run in a LiveKit
-> room. See [How to test](#how-to-test).
+> Against the real API on prod, the client has run the 18 recordings of step 6 of the QA test
+> flow in screening mode (2026-12-28): all 18 verdicts were as expected. The rest of the QA set,
+> continuous mode and the live tests with a valid key have not been run. The connector and the
+> demo bot have not been run in a LiveKit room. See [How to test](#how-to-test).
 
 ## What is in this folder
 

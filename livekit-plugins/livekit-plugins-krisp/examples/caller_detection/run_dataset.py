@@ -576,7 +576,7 @@ def write_report(
         "## By step and mode",
         "",
         "| Step | Mode | Calls | Pass | Fail | Known | Flaky | Written down |",
-        "|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|",
     ]
     groups: dict[tuple[str, str], list[CallResult]] = {}
     for r in results:
