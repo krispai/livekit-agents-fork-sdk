@@ -25,6 +25,8 @@ result and decides what to do: drop the call, move it to a cheaper model, or car
 | `run_dataset.py` | Runs a labelled set of recordings and compares the results with a saved run |
 | `dispatch-rule.example.json` | SIP dispatch rule that starts the bot and the connector together |
 | `PLAN.md` | The development plan, with what is done and what is open |
+| `USAGE.md` | Short usage guide for developers who integrate the connector |
+| `QA.md` | Short guide for QA: running the QA test audio and reading the results |
 
 The detection logic itself is `AICallerDetector` in the plugin
 (`livekit/plugins/krisp/caller_detection.py`). The connector is the part that knows about rooms.
@@ -384,7 +386,6 @@ was written.
 |---|---|
 | A hidden agent can publish a data message that the bot receives | Result delivery depends on it. If it can't, the connector has to join visible |
 | A SIP call gives clean caller-only audio at 16 kHz | Detection quality depends on it |
-| The real API accepts a session with a valid key and returns a verdict | Only a wrong key has been tried against the real API. Levels 2 and 3 of [How to test](#how-to-test) cover this |
 | Silence inserted while the sender waits for audio is rare on a real call | The sender keeps a 40 ms cushion. Network jitter above that adds short silent gaps |
 | The bot receives the result when it joins late | Data messages aren't replayed |
 | Both demo actions work on a live call | `drop` deletes the room; `downgrade` switches the session's model |
