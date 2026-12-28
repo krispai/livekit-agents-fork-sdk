@@ -145,6 +145,31 @@ ivr/menu.wav,,9 automatic messages,,
 | `mode` | `screening`, `continuous` or `both`. Overrides `--mode` |
 | `id` | Name of the call in the results. Default: the `file` value |
 
+The file list of the QA test audio, `test_audio_list.csv`, is read as it is, so the QA set needs
+no manifest of its own. `--list` prints the calls without running them:
+
+```bash
+python run_dataset.py --manifest <AICD_test_audio>/test_audio_list.csv --env stage --steps 6
+python run_dataset.py --manifest <AICD_test_audio>/test_audio_list.csv --env stage --concurrency 10
+python run_dataset.py --manifest <AICD_test_audio>/test_audio_list.csv --step13 --concurrency 10
+python run_dataset.py --manifest <AICD_test_audio>/test_audio_list.csv --list
+```
+
+| Option | Meaning |
+|---|---|
+| `--env` | `stage`, `plive` or `prod`, the servers of the flow. `--url` takes any other address |
+| `--steps` | Only these steps, for example `6,7,14`. Without it, every step except the protocol file of steps 1 to 5 |
+| `--step13` | Only the 25 files marked for step 13 |
+| `--only-mode` | Leave out the calls in the other mode |
+| `--limit` | Only the first N calls |
+
+From that list the runner also takes the QA note. A call that fails where the note says a wrong
+verdict was seen before ("Known bug", "Not new", "open") gets the status `known` and does not
+fail the run; a note that says "fixed" gives no such excuse. "human, then synthetic" passes when
+the verdicts during a continuous call show `human` and later `synthetic` or `suspicious`. The
+whole set is 687 screening calls and 350 continuous calls. The QA audio is for use inside Krisp
+only: keep it and the result files out of this repository.
+
 The rules are the flow's. A call expected to be `synthetic` passes on `synthetic` or
 `suspicious`. A call expected to be `human` passes on `human` only; `uncertain` fails. A call
 that ends with an error fails, whatever was expected. Every failed call is run again alone; if
@@ -154,7 +179,7 @@ The run writes four files to `--out` (default `aicd-results/<time>`):
 
 | File | Content |
 |---|---|
-| `results.csv` | One row per call: `id`, `file`, `step`, `mode`, `expected`, `verdict`, `confidence`, `synthetic_score`, `end`, `error`, `speech_ms`, `audio_ms`, `request_id`, `seconds`, `status`, `note` |
+| `results.csv` | One row per call: `id`, `file`, `step`, `mode`, `expected`, `verdict`, `confidence`, `synthetic_score`, `end`, `error`, `speech_ms`, `audio_ms`, `during` (the verdicts during the call, repeats removed), `verdict_count`, `last_verdict_ms`, `request_id`, `seconds`, `status`, `note`, `qa_note` |
 | `results.json` | The same, plus every verdict received during the call with its time, and the first attempt of a call that was run again |
 | `report.md` | Totals, a table by step and mode, and every difference with its session ID |
 | `client.log` | The client's log for the run |

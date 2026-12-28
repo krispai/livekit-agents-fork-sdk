@@ -723,6 +723,52 @@ def test_dataset_verdict_rules(expected: str, verdict: str, error: str, status: 
     assert _run_dataset().judge(expected, verdict, error)[0] == status
 
 
+def test_dataset_reads_the_qa_file_list(tmp_path: Path) -> None:
+    rd = _run_dataset()
+    listing = tmp_path / "test_audio_list.csv"
+    listing.write_text(
+        "\ufeffstep,file,seconds,what,mode,expected_verdict,note,also_for_step_13\n"
+        '1-5,p/ai.wav,79.9,x,screening and continuous,synthetic or suspicious,"first seconds",\n'
+        "7,s7/a.wav,17.1,x,screening and continuous,human,Not new: we also got synthetic,yes\n"
+        '9,s9/m.wav,25.7,x,screening,"no fixed answer, write it down",,\n'
+        '11,s11/c.wav,56.0,x,continuous,"human, then synthetic",,\n'
+        '14,s14/q.wav,30.0,x,screening,unknown (too little speech),"D-1, fixed",\n',
+        encoding="utf-8",
+    )
+    cases = rd.load_manifest(listing, "screening")
+    chosen = rd.select_cases(cases, steps=None, step13=False, modes=None)
+    assert [(c.step, c.mode, c.expected) for c in chosen] == [
+        ("7", "screening", "human"),
+        ("7", "continuous", "human"),
+        ("9", "screening", ""),
+        ("11", "continuous", "human_then_synthetic"),
+        ("14", "screening", "unknown"),
+    ]
+    assert len(rd.select_cases(cases, steps={"1-5"}, step13=False, modes={"screening"})) == 1
+    assert [c.id for c in rd.select_cases(cases, steps=None, step13=True, modes=None)] == [
+        "s7/a.wav",
+        "s7/a.wav",
+    ]
+
+    # A wrong verdict that the QA note describes is known, not new. An error never is.
+    assert rd.is_known("Not new: we also got synthetic")
+    assert rd.is_known("Known bug Q-13: uncertain")
+    assert rd.is_known("Q-R2, open: passes as human")
+    assert not rd.is_known("Known bug D-1, fixed")
+    assert not rd.is_known("")
+
+    assert rd.judge("human_then_synthetic", "synthetic", "", "human>synthetic")[0] == "pass"
+    assert (
+        rd.judge("human_then_synthetic", "human", "", "human>uncertain>suspicious>human")[0]
+        == "pass"
+    )
+    assert rd.judge("human_then_synthetic", "human", "", "synthetic>human")[0] == "fail"
+    assert rd.judge("human_then_synthetic", "synthetic", "", "synthetic")[0] == "fail"
+    updates = [{"verdict": v} for v in ("human", "human", "synthetic", "synthetic")]
+    assert rd.verdict_sequence(updates, "synthetic") == "human>synthetic"
+    assert rd.verdict_sequence([], "unknown") == "unknown"
+
+
 def test_dataset_manifest_and_baseline(tmp_path: Path) -> None:
     rd = _run_dataset()
     manifest = tmp_path / "set.csv"

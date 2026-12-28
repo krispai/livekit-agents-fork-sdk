@@ -23,9 +23,20 @@ The manifest is a CSV file with a header row:
 - ``expected``: ``human``, ``synthetic``, ``unknown``, or empty to only write the verdict
   down. ``synthetic`` passes on ``synthetic`` or ``suspicious``; ``human`` passes on
   ``human`` only.
+- ``human_then_synthetic`` is also accepted as ``expected``, for a continuous call in
+  which a real person is followed by an AI voice.
 - ``step``, ``mode``, ``id``: optional. ``mode`` is ``screening``, ``continuous`` or
   ``both`` and overrides ``--mode``. ``id`` names the call in results; the default is the
   ``file`` value.
+
+The file list of the QA test audio (``test_audio_list.csv``, with the columns ``step``,
+``file``, ``mode``, ``expected_verdict``, ``note``, ``also_for_step_13``) is read as it is:
+
+    python run_dataset.py --manifest AICD_test_audio/test_audio_list.csv --env stage --steps 6
+    python run_dataset.py --manifest AICD_test_audio/test_audio_list.csv --step13 --concurrency 10
+
+A failed call whose QA note says that the wrong verdict was seen before ("Known bug",
+"Not new", "open") gets the status ``known`` and does not fail the run.
 
 Each call is streamed at real time, so a run takes as long as the audio that is checked.
 Every call opens a real session and counts against the account's usage.
@@ -59,7 +70,29 @@ from livekit.plugins import krisp
 
 SAMPLE_RATE = 16000
 AUDIO_SUFFIXES = {".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".mp4", ".webm", ".aac"}
-EXPECTED_VALUES = {"human", "synthetic", "unknown", ""}
+EXPECTED_VALUES = {"human", "synthetic", "unknown", "human_then_synthetic", ""}
+SYNTHETIC_VERDICTS = ("synthetic", "suspicious")
+
+# The servers of the QA test flow.
+HOSTS = {
+    "prod": "streaming.krisp.ai",
+    "plive": "plive.streaming.krisp.ai",
+    "stage": "stage.streaming.krisp.ai",
+}
+
+# ``expected_verdict`` and ``mode`` as the QA file list writes them.
+QA_EXPECTED = {
+    "human": "human",
+    "synthetic or suspicious": "synthetic",
+    "unknown": "unknown",
+    "unknown (too little speech)": "unknown",
+    "human, then synthetic": "human_then_synthetic",
+    "no fixed answer, write it down": "",
+    "the checks go on": "",
+}
+QA_MODES = {"screening and continuous": "both"}
+# Protocol cases, not verdict cases: left out unless --steps names them.
+QA_STEPS_OFF_BY_DEFAULT = {"1-5"}
 MODES = ("screening", "continuous")
 
 # What the client reports when it, the network or this script failed. Anything else in
@@ -82,10 +115,14 @@ CSV_COLUMNS = [
     "error",
     "speech_ms",
     "audio_ms",
+    "during",
+    "verdict_count",
+    "last_verdict_ms",
     "request_id",
     "seconds",
     "status",
     "note",
+    "qa_note",
 ]
 
 
@@ -96,6 +133,8 @@ class Case:
     expected: str
     mode: str
     step: str = ""
+    qa_note: str = ""
+    step13: bool = False
 
 
 @dataclass
@@ -118,8 +157,14 @@ class CallResult:
     request_id: str = ""
     seconds: float = 0.0
     status: str = ""
-    """``pass``, ``fail``, ``recorded`` (nothing expected) or ``flaky`` (passed alone)."""
+    """``pass``, ``fail``, ``known`` (failed, and the QA note says it is not new),
+    ``recorded`` (nothing expected) or ``flaky`` (passed alone)."""
     note: str = ""
+    qa_note: str = ""
+    during: str = ""
+    """The verdicts received during the call, repeats removed, e.g. ``human>synthetic``."""
+    verdict_count: int = 0
+    last_verdict_ms: int = 0
     verdicts: list[dict[str, Any]] = field(default_factory=list)
     first_attempt: dict[str, Any] | None = None
     """The failed attempt, when the call was run again alone."""
@@ -128,17 +173,48 @@ class CallResult:
 # -- judging and comparing -------------------------------------------------------------------
 
 
-def judge(expected: str, verdict: str, error: str) -> tuple[str, str]:
-    """Return ``(status, note)`` for one call, by the rules of the QA test flow."""
+def judge(expected: str, verdict: str, error: str, during: str = "") -> tuple[str, str]:
+    """Return ``(status, note)`` for one call, by the rules of the QA test flow.
+
+    ``during`` is the sequence of verdicts received during the call, as
+    :func:`verdict_sequence` writes it. Only ``human_then_synthetic`` needs it.
+    """
     if error:
         return "fail", f"ended with error {error}"
     if expected == "":
         return "recorded", ""
+    if expected == "human_then_synthetic":
+        seen = during.split(">") if during else []
+        ok = "human" in seen and any(
+            v in SYNTHETIC_VERDICTS for v in seen[seen.index("human") + 1 :]
+        )
+        return (
+            ("pass", "")
+            if ok
+            else ("fail", f"expected human, then synthetic; got {during or verdict}")
+        )
     if expected == "synthetic":
-        ok = verdict in ("synthetic", "suspicious")
+        ok = verdict in SYNTHETIC_VERDICTS
     else:
         ok = verdict == expected
     return ("pass", "") if ok else ("fail", f"expected {expected}, got {verdict}")
+
+
+def verdict_sequence(updates: list[dict[str, Any]], final: str) -> str:
+    """Join the verdicts of a call in order, without repeats: ``human>synthetic``."""
+    seq: list[str] = []
+    for verdict in [*(str(u.get("verdict")) for u in updates), final]:
+        if not seq or seq[-1] != verdict:
+            seq.append(verdict)
+    return ">".join(seq)
+
+
+def is_known(qa_note: str) -> bool:
+    """Whether a QA note says that a wrong verdict was seen there before."""
+    note = qa_note.lower()
+    if "fixed" in note:
+        return False
+    return note.startswith(("known bug", "not new")) or "open:" in note
 
 
 def compare(result: CallResult, baseline: dict[str, str]) -> list[str]:
@@ -157,19 +233,28 @@ def compare(result: CallResult, baseline: dict[str, str]) -> list[str]:
 
 
 def load_manifest(path: Path, default_mode: str) -> list[Case]:
+    """Read a manifest in this script's format or in the format of the QA file list."""
     cases: list[Case] = []
     with path.open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         if not reader.fieldnames or "file" not in reader.fieldnames:
             raise ValueError(f"{path}: the manifest needs a header row with a 'file' column")
+        qa_list = "expected_verdict" in reader.fieldnames
         for line, row in enumerate(reader, start=2):
             file = (row.get("file") or "").strip()
             if not file:
                 continue
-            expected = (row.get("expected") or "").strip().lower()
+            expected = (
+                (row.get("expected_verdict" if qa_list else "expected") or "").strip().lower()
+            )
+            mode = (row.get("mode") or "").strip().lower()
+            if qa_list:
+                if expected not in QA_EXPECTED:
+                    raise ValueError(f"{path}:{line}: unknown expected_verdict {expected!r}")
+                expected, mode = QA_EXPECTED[expected], QA_MODES.get(mode, mode)
             if expected not in EXPECTED_VALUES:
                 raise ValueError(f"{path}:{line}: expected must be human, synthetic or unknown")
-            mode = (row.get("mode") or "").strip().lower() or default_mode
+            mode = mode or default_mode
             if mode not in (*MODES, "both"):
                 raise ValueError(f"{path}:{line}: mode must be screening, continuous or both")
             for m in MODES if mode == "both" else (mode,):
@@ -180,8 +265,25 @@ def load_manifest(path: Path, default_mode: str) -> list[Case]:
                         expected=expected,
                         mode=m,
                         step=(row.get("step") or "").strip(),
+                        qa_note=(row.get("note") or "").strip() if qa_list else "",
+                        step13=(row.get("also_for_step_13") or "").strip().lower() == "yes",
                     )
                 )
+    return cases
+
+
+def select_cases(
+    cases: list[Case], *, steps: set[str] | None, step13: bool, modes: set[str] | None
+) -> list[Case]:
+    """Apply --steps, --step13 and --only-mode."""
+    if step13:
+        cases = [c for c in cases if c.step13]
+    if steps is not None:
+        cases = [c for c in cases if c.step in steps]
+    else:
+        cases = [c for c in cases if c.step not in QA_STEPS_OFF_BY_DEFAULT]
+    if modes is not None:
+        cases = [c for c in cases if c.mode in modes]
     return cases
 
 
@@ -289,7 +391,12 @@ async def run_case(
     case: Case, options: RunOptions, http_session: aiohttp.ClientSession
 ) -> CallResult:
     out = CallResult(
-        id=case.id, file=str(case.path), step=case.step, mode=case.mode, expected=case.expected
+        id=case.id,
+        file=str(case.path),
+        step=case.step,
+        mode=case.mode,
+        expected=case.expected,
+        qa_note=case.qa_note,
     )
     started = time.monotonic()
     try:
@@ -334,8 +441,17 @@ async def run_case(
         out.error = api_error or result.reason
     else:
         out.end = result.reason
-    out.status, out.note = judge(case.expected, out.verdict, out.error)
+    out.during = verdict_sequence(out.verdicts, out.verdict)
+    out.verdict_count = len(out.verdicts)
+    out.last_verdict_ms = int(out.verdicts[-1]["at_ms"]) if out.verdicts else 0
+    out.status, out.note = judge(case.expected, out.verdict, out.error, out.during)
     return out
+
+
+def mark_known(result: CallResult) -> None:
+    """A failure that the QA note already describes is not a new one."""
+    if result.status == "fail" and result.error == "" and is_known(result.qa_note):
+        result.status = "known"
 
 
 def apply_baseline(result: CallResult, saved: dict[str, str] | None) -> None:
@@ -368,6 +484,7 @@ async def run_all(
                 result = await run_case(case, options, http_session)
             if baseline is not None:
                 apply_baseline(result, find_baseline(baseline, case))
+            mark_known(result)
             done += 1
             print(
                 f"[{done}/{len(cases)}] {result.status:8} {result.mode:10} "
@@ -390,6 +507,7 @@ async def run_all(
                 again.first_attempt = {
                     k: getattr(first, k) for k in ("verdict", "end", "error", "request_id", "note")
                 }
+                mark_known(again)
                 if again.status != "fail":
                     again.status = "flaky"
                     again.note = f"failed first ({first.note}), passed when run again alone"
@@ -432,7 +550,10 @@ def write_report(
     unmatched: int,
     leaks: list[str],
 ) -> None:
-    counts = {s: sum(r.status == s for r in results) for s in ("pass", "fail", "flaky", "recorded")}
+    counts = {
+        s: sum(r.status == s for r in results)
+        for s in ("pass", "fail", "known", "flaky", "recorded")
+    }
     lines = [
         "# AI Caller Detection: data set run through the LiveKit client",
         "",
@@ -440,6 +561,7 @@ def write_report(
         f"- Server: {label or 'not named'} (`{url}`)",
         f"- Calls: {len(results)}, at most {concurrency} at once",
         f"- Passed: {counts['pass']}. Failed: {counts['fail']}. "
+        f"Failed as the QA note says (known): {counts['known']}. "
         f"Failed once, passed alone: {counts['flaky']}. Only written down: {counts['recorded']}",
     ]
     if baseline_path is not None:
@@ -453,7 +575,7 @@ def write_report(
         "",
         "## By step and mode",
         "",
-        "| Step | Mode | Calls | Pass | Fail | Flaky | Written down |",
+        "| Step | Mode | Calls | Pass | Fail | Known | Flaky | Written down |",
         "|---|---|---|---|---|---|---|",
     ]
     groups: dict[tuple[str, str], list[CallResult]] = {}
@@ -462,23 +584,25 @@ def write_report(
     for (step, mode), rows in groups.items():
         n = {s: sum(r.status == s for r in rows) for s in counts}
         lines.append(
-            f"| {step} | {mode} | {len(rows)} | {n['pass']} | {n['fail']} | {n['flaky']} "
+            f"| {step} | {mode} | {len(rows)} | {n['pass']} | {n['fail']} | {n['known']} | {n['flaky']} "
             f"| {n['recorded']} |"
         )
 
-    problems = [r for r in results if r.status in ("fail", "flaky")]
+    problems = [r for r in results if r.status in ("fail", "known", "flaky")]
+    problems.sort(key=lambda r: ("fail", "flaky", "known").index(r.status))
     lines += ["", "## Differences", ""]
     if not problems:
         lines.append("None.")
     else:
         lines += [
-            "| Call | Mode | Status | Verdict | End or error | Session | What differs |",
-            "|---|---|---|---|---|---|---|",
+            "| Call | Mode | Status | Verdict | During the call | End or error | Session "
+            "| What differs | QA note |",
+            "|---|---|---|---|---|---|---|---|---|",
         ]
         for r in problems:
             lines.append(
-                f"| {r.id} | {r.mode} | {r.status} | {r.verdict} | {r.end or r.error} "
-                f"| {r.request_id or '-'} | {r.note} |"
+                f"| {r.id} | {r.mode} | {r.status} | {r.verdict} | {r.during or '-'} "
+                f"| {r.end or r.error} | {r.request_id or '-'} | {r.note} | {r.qa_note} |"
             )
 
     lines += [
@@ -486,7 +610,8 @@ def write_report(
         "A call expected to be `synthetic` passes on `synthetic` or `suspicious`. A call "
         "expected to be `human` passes on `human` only. Any error fails the call. With a "
         "baseline, a call also fails when its verdict, end or error differs from the saved "
-        "result.",
+        "result. `known` is a call that failed where the QA note says a wrong verdict was "
+        "seen before.",
         "",
     ]
     (out_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
@@ -522,12 +647,20 @@ def main() -> int:
     parser.add_argument("--frame-ms", type=int, default=20,
                         help="size of the audio frames given to the client (default 20)")  # fmt: skip
     parser.add_argument("--url", help="API endpoint (default: KRISP_AICD_URL or production)")
+    parser.add_argument("--env", choices=sorted(HOSTS), help="server of the QA test flow")
     parser.add_argument("--label", default="", help="server name for the report, e.g. stage")
+    parser.add_argument("--steps", help="only these steps of the manifest, e.g. 6,7,14")
+    parser.add_argument("--step13", action="store_true",
+                        help="only the files marked for step 13 in the QA file list")  # fmt: skip
+    parser.add_argument("--only-mode", choices=MODES, help="leave out calls in the other mode")
+    parser.add_argument("--limit", type=int, help="run only the first N calls")
+    parser.add_argument("--list", action="store_true",
+                        help="print the calls that would run, and stop")  # fmt: skip
     parser.add_argument("--out", type=Path, help="output folder")
     args = parser.parse_args()
 
     api_key = os.getenv("KRISP_API_KEY")
-    if not api_key:
+    if not api_key and not args.list:
         print("error: KRISP_API_KEY is not set", file=sys.stderr)
         return 2
     if not 10 <= args.frame_ms <= 1000:
@@ -544,9 +677,21 @@ def main() -> int:
     except (ValueError, OSError, KeyError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    cases = select_cases(
+        cases,
+        steps={x.strip() for x in args.steps.split(",")} if args.steps else None,
+        step13=args.step13,
+        modes={args.only_mode} if args.only_mode else None,
+    )[: args.limit]
     if not cases:
         print("error: no recordings. Give --manifest, --human or --synthetic", file=sys.stderr)
         return 2
+    if args.list:
+        for c in cases:
+            print(f"{c.step:5} {c.mode:10} {c.expected or '-':20} {c.id}")
+        print(f"{len(cases)} calls")
+        return 0
+    assert api_key
 
     out_dir: Path = args.out or Path("aicd-results") / time.strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -555,7 +700,13 @@ def main() -> int:
     logging.getLogger().addHandler(handler)
     logging.getLogger().setLevel(logging.INFO)
 
-    url = args.url or os.getenv("KRISP_AICD_URL") or krisp.caller_detection.DEFAULT_URL
+    url = (
+        args.url
+        or (f"wss://{HOSTS[args.env]}/vs/aicd" if args.env else None)
+        or os.getenv("KRISP_AICD_URL")
+        or krisp.caller_detection.DEFAULT_URL
+    )
+    label = args.label or args.env or ""
     options = RunOptions(url=url, frame_ms=args.frame_ms)
     results = asyncio.run(
         run_all(
@@ -576,7 +727,7 @@ def main() -> int:
         results,
         {
             "url": url,
-            "label": args.label,
+            "label": label,
             "concurrency": args.concurrency,
             "frame_ms": args.frame_ms,
             "baseline": str(args.baseline) if args.baseline else None,
@@ -587,7 +738,7 @@ def main() -> int:
         out_dir,
         results,
         url=url,
-        label=args.label,
+        label=label,
         concurrency=args.concurrency,
         baseline_path=args.baseline,
         unmatched=unmatched,
@@ -595,7 +746,8 @@ def main() -> int:
     )
 
     failed = sum(r.status == "fail" for r in results)
-    print(f"{len(results)} calls, {failed} failed. Report: {out_dir / 'report.md'}")
+    known = sum(r.status == "known" for r in results)
+    print(f"{len(results)} calls, {failed} failed, {known} known. Report: {out_dir / 'report.md'}")
     return 1 if failed or leaks else 0
 
 
